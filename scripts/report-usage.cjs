@@ -28,7 +28,7 @@
  *
  * Env attendues :
  *   EXEC_FILE             chemin du execution_file (steps.<id>.outputs.execution_file)
- *   ISSUE_NUM             numéro d'issue GitHub
+ *   ISSUE_NUM             numéro d'issue GitHub du ticket (absent/invalide → pas de POST)
  *   WORKFLOW_NAME         ex. "Claude Plan"
  *   STEP_NAME             ex. "plan" | "validate" | "implement"
  *   RUN_ID               github.run_id
@@ -347,6 +347,14 @@ async function main() {
     return;
   }
 
+  // Sans ticket, la ligne ne servirait à rien (l'agrégation se fait par issue) :
+  // on ne poste pas plutôt que de tout ranger sous #0 (ancien comportement).
+  const issueRaw = String(process.env.ISSUE_NUM || "").trim();
+  if (!/^[1-9]\d*$/.test(issueRaw)) {
+    warn(`ISSUE_NUM absent ou invalide ("${issueRaw}", step=${process.env.STEP_NAME}) — skip`);
+    return;
+  }
+
   const turns = loadTurns(process.env.EXEC_FILE || "");
   const tokens = parseUsage(turns, process.env.CLAUDE_MODEL || "");
   const total =
@@ -364,7 +372,7 @@ async function main() {
 
   const payload = {
     repo: { owner, name },
-    ghIssueNumber: Number(process.env.ISSUE_NUM || 0),
+    ghIssueNumber: Number(issueRaw),
     runId: process.env.RUN_ID || "unknown",
     workflow: process.env.WORKFLOW_NAME || "unknown",
     step: process.env.STEP_NAME || "unknown",

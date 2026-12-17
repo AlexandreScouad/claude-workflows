@@ -138,6 +138,7 @@ jobs:
           rm -rf .claude-workflows-skills
 
       - name: Comprehension with Claude
+        id: claude
         uses: anthropics/claude-code-action@v1
         env:
           ISSUE_TITLE: ${{ steps.ctx.outputs.title }}
@@ -173,6 +174,25 @@ jobs:
             `exclusions`/`questions` : tableau vide si rien à exclure / aucune
             question. Ne poste rien toi-même sur l'issue — le workflow publie.
           claude_args: '--model ${{ inputs.model }} --max-turns ${{ inputs.max_turns }}'
+
+      # ── Tracking usage Claude → DB feedback-app (cf. scripts/report-usage.cjs) ──
+      - name: Report Claude usage
+        if: always() && steps.claude.outputs.execution_file != ''
+        env:
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+          ISSUE_NUM: ${{ steps.ctx.outputs.issue }}
+          REPO: ${{ steps.ctx.outputs.repo }}
+          WORKFLOW_NAME: Claude Comprehension
+          STEP_NAME: comprehension
+          RUN_ID: ${{ github.run_id }}
+          CLAUDE_MODEL: ${{ inputs.model }}
+          FEEDBACK_APP_URL: ${{ vars.FEEDBACK_APP_URL }}
+          AGENT_CALLBACK_SECRET: ${{ secrets.AGENT_CALLBACK_SECRET }}
+        run: |
+          REF="${{ github.job_workflow_sha || github.sha }}"
+          curl -fsSL "https://raw.githubusercontent.com/AlexandreScouad/claude-workflows/${REF}/scripts/report-usage.cjs" -o "$RUNNER_TEMP/report-usage.cjs" \
+            && node "$RUNNER_TEMP/report-usage.cjs" \
+            || echo "::notice::report-usage (comprehension) skipped"
 
       - name: Publier le precheck
         if: success()
