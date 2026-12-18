@@ -7,7 +7,8 @@
  * ⚠️ Ne calcule PAS le coût et n'écrit AUCUN fichier (contrairement à l'ancien
  * scripts/parse-claude-execution.ts de cockpit qui commitait .claude/usage/*.jsonl
  * dans le repo cible). Le coût € est calculé côté feedback-app — table de prix
- * unique. Ici on n'envoie que les tokens bruts + le modèle.
+ * unique. Ici on n'envoie que les tokens bruts, par modèle (cf. parseUsage),
+ * plus l'estimation `total_cost_usd` de Claude Code, à titre de contrôle.
  *
  * Tolérant : tout problème (fichier manquant, JSON invalide, réseau) → warn +
  * exit 0. Le tracking d'usage ne doit JAMAIS casser le pipeline.
@@ -27,7 +28,7 @@
  *
  * Env attendues :
  *   EXEC_FILE             chemin du execution_file (steps.<id>.outputs.execution_file)
- *   ISSUE_NUM             numéro d'issue GitHub
+ *   ISSUE_NUM             numéro d'issue GitHub du ticket (absent/invalide → pas de POST)
  *   WORKFLOW_NAME         ex. "Claude Plan"
  *   STEP_NAME             ex. "plan" | "validate" | "implement"
  *   RUN_ID               github.run_id
@@ -174,39 +175,160 @@ function detectUsageLimit(turns) {
 }
 
 /**
- * Agrège les tokens des turns `assistant` (message.usage) et lit la durée du
- * turn `result`.
+ * Entier ≥ 0 tolérant (champ absent, null, chaîne…).
  */
-function parseTokens(turns) {
-  let model = process.env.CLAUDE_MODEL || "";
-  let input = 0;
-  let output = 0;
-  let cacheCreate = 0;
-  let cacheRead = 0;
-  let durationMs = 0;
+function count(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/** "claude-opus-4-8[1m]" → "claude-opus-4-8" (clés de `modelUsage` vs `message.model`). */
+function baseModel(model) {
+  return String(model || "").replace(/\[[^\]]*\]\s*$/, "").trim();
+}
+
+/** Dernier message `result` (le seul qui porte les totaux justes). */
+function findResult(turns) {
+  let result = null;
+  for (const turn of turns) {
+    if (turn && typeof turn === "object" && turn.type === "result") result = turn;
+  }
+  return result;
+}
+
+/**
+ * Tokens des messages `assistant`, PAR MODÈLE, dédoublonnés par `message.id`.
+ *
+ * Doc SDK (Cost tracking) : quand Claude appelle des outils en parallèle,
+ * plusieurs messages partagent le même `id` avec un `usage` identique — les
+ * additionner tous gonfle le total. Et l'`output_tokens` par message est
+ * provisoire : seul le message `result` donne la sortie juste. Ce comptage ne
+ * sert donc que de repli (run interrompu sans `result`) et pour la part
+ * d'écritures cache en TTL 1 h, que `modelUsage` ne détaille pas.
+ */
+function assistantUsageByModel(turns) {
+  const seen = new Map(); // message.id → entrée déjà comptée
+  const byModel = new Map();
+  let anonymous = 0;
 
   for (const turn of turns) {
-    if (!turn || typeof turn !== "object") continue;
-    if (!model) model = turn.message?.model || turn.model || "";
-    if (turn.type === "assistant" && turn.message?.usage) {
-      const u = turn.message.usage;
-      input += Number(u.input_tokens || 0);
-      output += Number(u.output_tokens || 0);
-      cacheCreate += Number(u.cache_creation_input_tokens || 0);
-      cacheRead += Number(u.cache_read_input_tokens || 0);
+    if (!turn || typeof turn !== "object" || turn.type !== "assistant") continue;
+    const msg = turn.message;
+    if (!msg || !msg.usage) continue;
+    const u = msg.usage;
+    const id = typeof msg.id === "string" && msg.id ? msg.id : `anon-${anonymous++}`;
+    const prev = seen.get(id);
+    if (prev) {
+      // Même message rediffusé : on ne garde que la plus grande sortie vue.
+      const out = count(u.output_tokens);
+      if (out > prev.lastOutput) {
+        prev.entry.outputTokens += out - prev.lastOutput;
+        prev.lastOutput = out;
+      }
+      continue;
     }
-    if (turn.type === "result" && typeof turn.duration_ms === "number") {
-      durationMs = turn.duration_ms;
+    const model = baseModel(msg.model);
+    const entry = byModel.get(model) || {
+      model,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheCreationTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreation1hTokens: 0,
+    };
+    entry.inputTokens += count(u.input_tokens);
+    entry.outputTokens += count(u.output_tokens);
+    entry.cacheCreationTokens += count(u.cache_creation_input_tokens);
+    entry.cacheReadTokens += count(u.cache_read_input_tokens);
+    entry.cacheCreation1hTokens += count(u.cache_creation?.ephemeral_1h_input_tokens);
+    byModel.set(model, entry);
+    seen.set(id, { entry, lastOutput: count(u.output_tokens) });
+  }
+  return byModel;
+}
+
+/**
+ * Consommation d'un step, par ordre de fiabilité :
+ *  1. `result.modelUsage` — par modèle, sous-agents compris, sortie juste
+ *     (usageSource "result_model_usage") ;
+ *  2. `result.usage` — boucle principale seule, attribuée au modèle du step
+ *     (usageSource "result_usage", vieux Claude Code sans `modelUsage`) ;
+ *  3. messages `assistant` dédoublonnés — run interrompu, sortie sous-estimée
+ *     (usageSource "assistant_dedup").
+ * `reportedCostUsd` = `result.total_cost_usd`, l'estimation de Claude Code
+ * (calculée côté client, pas la facturation) — envoyée pour contrôle croisé,
+ * feedback-app garde son propre calcul.
+ */
+function parseUsage(turns, stepModelEnv) {
+  const result = findResult(turns);
+  const assistant = assistantUsageByModel(turns);
+
+  let stepModel = stepModelEnv || "";
+  if (!stepModel) {
+    for (const turn of turns) {
+      const m = turn && typeof turn === "object" ? turn.message?.model || turn.model : "";
+      if (m) {
+        stepModel = m;
+        break;
+      }
     }
   }
 
+  let models = [];
+  let usageSource = "assistant_dedup";
+  const modelUsage = result && result.modelUsage;
+  if (modelUsage && typeof modelUsage === "object" && Object.keys(modelUsage).length > 0) {
+    usageSource = "result_model_usage";
+    for (const [model, m] of Object.entries(modelUsage)) {
+      if (!m || typeof m !== "object") continue;
+      const cacheCreationTokens = count(m.cacheCreationInputTokens);
+      const fromAssistant = assistant.get(baseModel(model));
+      models.push({
+        model,
+        inputTokens: count(m.inputTokens),
+        outputTokens: count(m.outputTokens),
+        cacheCreationTokens,
+        cacheReadTokens: count(m.cacheReadInputTokens),
+        // Borne basse : boucle principale seulement (les sous-agents ne sont pas
+        // dans les messages). Plafonnée au total d'écritures cache du modèle.
+        cacheCreation1hTokens: Math.min(fromAssistant ? fromAssistant.cacheCreation1hTokens : 0, cacheCreationTokens),
+      });
+    }
+  } else if (result && result.usage && typeof result.usage === "object") {
+    usageSource = "result_usage";
+    const u = result.usage;
+    const cacheCreationTokens = count(u.cache_creation_input_tokens);
+    let cache1h = count(u.cache_creation?.ephemeral_1h_input_tokens);
+    if (!cache1h) for (const e of assistant.values()) cache1h += e.cacheCreation1hTokens;
+    models.push({
+      model: stepModel,
+      inputTokens: count(u.input_tokens),
+      outputTokens: count(u.output_tokens),
+      cacheCreationTokens,
+      cacheReadTokens: count(u.cache_read_input_tokens),
+      cacheCreation1hTokens: Math.min(cache1h, cacheCreationTokens),
+    });
+  } else {
+    models = [...assistant.values()].map((e) => ({ ...e, model: e.model || stepModel }));
+  }
+
+  models = models.filter(
+    (m) => m.model && m.inputTokens + m.outputTokens + m.cacheCreationTokens + m.cacheReadTokens > 0,
+  );
+
+  const sum = (k) => models.reduce((acc, m) => acc + m[k], 0);
+  const reported = result ? Number(result.total_cost_usd) : NaN;
+
   return {
-    model: model || process.env.CLAUDE_MODEL || "",
-    inputTokens: input,
-    outputTokens: output,
-    cacheCreationTokens: cacheCreate,
-    cacheReadTokens: cacheRead,
-    durationMs,
+    model: stepModel || (models[0] && models[0].model) || "",
+    inputTokens: sum("inputTokens"),
+    outputTokens: sum("outputTokens"),
+    cacheCreationTokens: sum("cacheCreationTokens"),
+    cacheReadTokens: sum("cacheReadTokens"),
+    durationMs: result && typeof result.duration_ms === "number" ? result.duration_ms : 0,
+    models,
+    usageSource,
+    reportedCostUsd: Number.isFinite(reported) && reported >= 0 ? reported : null,
   };
 }
 
@@ -225,8 +347,16 @@ async function main() {
     return;
   }
 
+  // Sans ticket, la ligne ne servirait à rien (l'agrégation se fait par issue) :
+  // on ne poste pas plutôt que de tout ranger sous #0 (ancien comportement).
+  const issueRaw = String(process.env.ISSUE_NUM || "").trim();
+  if (!/^[1-9]\d*$/.test(issueRaw)) {
+    warn(`ISSUE_NUM absent ou invalide ("${issueRaw}", step=${process.env.STEP_NAME}) — skip`);
+    return;
+  }
+
   const turns = loadTurns(process.env.EXEC_FILE || "");
-  const tokens = parseTokens(turns);
+  const tokens = parseUsage(turns, process.env.CLAUDE_MODEL || "");
   const total =
     tokens.inputTokens + tokens.outputTokens + tokens.cacheCreationTokens + tokens.cacheReadTokens;
   const usageLimit = detectUsageLimit(turns);
@@ -242,7 +372,7 @@ async function main() {
 
   const payload = {
     repo: { owner, name },
-    ghIssueNumber: Number(process.env.ISSUE_NUM || 0),
+    ghIssueNumber: Number(issueRaw),
     runId: process.env.RUN_ID || "unknown",
     workflow: process.env.WORKFLOW_NAME || "unknown",
     step: process.env.STEP_NAME || "unknown",
@@ -252,6 +382,12 @@ async function main() {
     cacheCreationTokens: tokens.cacheCreationTokens,
     cacheReadTokens: tokens.cacheReadTokens,
     durationMs: tokens.durationMs,
+    // Détail par modèle + provenance + estimation Claude Code. Les totaux
+    // ci-dessus restent envoyés : une feedback-app pas encore à jour les lit
+    // seuls (déploiement des deux dépôts dans n'importe quel ordre).
+    models: tokens.models,
+    usageSource: tokens.usageSource,
+    reportedCostUsd: tokens.reportedCostUsd,
     ...(usageLimit ? { usageLimit } : {}),
   };
 
@@ -262,10 +398,17 @@ async function main() {
     warn(`POST usage ${res.status}: ${res.body.slice(0, 200)}`);
     return;
   }
-  warn(`usage envoyé: ${total} tokens (${payload.model}, step=${payload.step})`);
+  warn(
+    `usage envoyé: ${total} tokens (${payload.model}, step=${payload.step}, source=${payload.usageSource}, ` +
+      `modèles=${payload.models.map((m) => m.model).join("+") || "-"}, estimation Claude Code=${payload.reportedCostUsd ?? "-"} $)`,
+  );
 }
 
-main().catch((e) => {
-  warn(`erreur inattendue: ${e.message}`);
-  process.exit(0);
-});
+module.exports = { parseUsage, assistantUsageByModel, findResult, baseModel, detectUsageLimit };
+
+if (require.main === module) {
+  main().catch((e) => {
+    warn(`erreur inattendue: ${e.message}`);
+    process.exit(0);
+  });
+}

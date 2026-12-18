@@ -157,6 +157,7 @@ jobs:
       # le paquet à la volée — pas de step d'install séparée nécessaire
       # (contrairement à Playwright driver brut utilisé par visual-regression.yml).
       - name: Verif-bug with Claude (Playwright MCP)
+        id: claude
         if: inputs.page_url != ''
         uses: anthropics/claude-code-action@v1
         env:
@@ -208,6 +209,25 @@ jobs:
           claude_args: >-
             --model ${{ inputs.model }} --max-turns ${{ inputs.max_turns }}
             --mcp-config '{"mcpServers":{"playwright":{"command":"npx","args":["-y","@playwright/mcp@latest","--headless","--isolated"]}}}'
+
+      # ── Tracking usage Claude → DB feedback-app (cf. scripts/report-usage.cjs) ──
+      - name: Report Claude usage
+        if: always() && steps.claude.outputs.execution_file != ''
+        env:
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+          ISSUE_NUM: ${{ steps.ctx.outputs.issue }}
+          REPO: ${{ steps.ctx.outputs.repo }}
+          WORKFLOW_NAME: Claude Verif-Bug
+          STEP_NAME: verif-bug
+          RUN_ID: ${{ github.run_id }}
+          CLAUDE_MODEL: ${{ inputs.model }}
+          FEEDBACK_APP_URL: ${{ vars.FEEDBACK_APP_URL }}
+          AGENT_CALLBACK_SECRET: ${{ secrets.AGENT_CALLBACK_SECRET }}
+        run: |
+          REF="${{ github.job_workflow_sha || github.sha }}"
+          curl -fsSL "https://raw.githubusercontent.com/AlexandreScouad/claude-workflows/${REF}/scripts/report-usage.cjs" -o "$RUNNER_TEMP/report-usage.cjs" \
+            && node "$RUNNER_TEMP/report-usage.cjs" \
+            || echo "::notice::report-usage (verif-bug) skipped"
 
       # ── page_url absente : rien à rejouer, verdict not_reproduced direct ──
       - name: Verdict par défaut sans page_url

@@ -207,6 +207,32 @@ jobs:
 
           claude_args: '--model ${{ inputs.model }} --max-turns ${{ inputs.max_turns }}'
 
+      # ── Tracking usage Claude → DB feedback-app (cf. scripts/report-usage.cjs) ──
+      # Ticket = issue liée à la PR : branche claude/issue-N, sinon « Closes #N »
+      # dans la description (lue via env, jamais interpolée dans le script).
+      - name: Report Claude usage
+        if: always() && steps.claude.outputs.execution_file != ''
+        env:
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          WORKFLOW_NAME: Claude Correction
+          STEP_NAME: correction
+          RUN_ID: ${{ github.run_id }}
+          CLAUDE_MODEL: ${{ inputs.model }}
+          FEEDBACK_APP_URL: ${{ vars.FEEDBACK_APP_URL }}
+          AGENT_CALLBACK_SECRET: ${{ secrets.AGENT_CALLBACK_SECRET }}
+        run: |
+          ISSUE_NUM=""
+          if [[ "$PR_HEAD_REF" =~ ^claude/issue-([0-9]+) ]]; then ISSUE_NUM="${BASH_REMATCH[1]}"; fi
+          if [ -z "$ISSUE_NUM" ]; then
+            ISSUE_NUM=$(printf '%s' "$PR_BODY" | grep -oP '(?:Closes|Fixes|Resolves)\s*#\K\d+' | head -1 || true)
+          fi
+          export ISSUE_NUM
+          REF="${{ github.job_workflow_sha || github.sha }}"
+          curl -fsSL "https://raw.githubusercontent.com/AlexandreScouad/claude-workflows/${REF}/scripts/report-usage.cjs" -o "$RUNNER_TEMP/report-usage.cjs" \
+            && node "$RUNNER_TEMP/report-usage.cjs" \
+            || echo "::notice::report-usage (correction) skipped"
+
       # Read Claude's outcome marker. If Claude refused (e.g. forbidden path),
       # we abort the run cleanly without committing anything.
       - name: Read Claude result

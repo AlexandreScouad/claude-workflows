@@ -251,6 +251,7 @@ jobs:
           rm -rf .claude-workflows-skills
 
       - name: Claude review
+        id: claude
         if: steps.changes.outputs.skip != 'true'
         uses: anthropics/claude-code-action@v1
         env:
@@ -339,6 +340,25 @@ jobs:
                ci-dessus, jamais un recalcul divergent.
 
           claude_args: '--model ${{ inputs.model }} --max-turns ${{ inputs.max_turns }}'
+
+      # ── Tracking usage Claude → DB feedback-app (cf. scripts/report-usage.cjs) ──
+      - name: Report Claude usage
+        if: always() && steps.claude.outputs.execution_file != ''
+        env:
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+          ISSUE_NUM: ${{ inputs.issue_number || steps.issue.outputs.number }}
+          REPO: ${{ steps.ctx.outputs.repo }}
+          WORKFLOW_NAME: Claude PR Review
+          STEP_NAME: review
+          RUN_ID: ${{ github.run_id }}
+          CLAUDE_MODEL: ${{ inputs.model }}
+          FEEDBACK_APP_URL: ${{ vars.FEEDBACK_APP_URL }}
+          AGENT_CALLBACK_SECRET: ${{ secrets.AGENT_CALLBACK_SECRET }}
+        run: |
+          REF="${{ github.job_workflow_sha || github.sha }}"
+          curl -fsSL "https://raw.githubusercontent.com/AlexandreScouad/claude-workflows/${REF}/scripts/report-usage.cjs" -o "$RUNNER_TEMP/report-usage.cjs" \
+            && node "$RUNNER_TEMP/report-usage.cjs" \
+            || echo "::notice::report-usage (review) skipped"
 
       # Derive le label gate 4 depuis les verdicts structures des 6 criteres
       # (.claude-pr-review-verdicts.json, ecrit par l'etape ci-dessus) : >=1

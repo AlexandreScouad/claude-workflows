@@ -344,6 +344,25 @@ jobs:
             --strict-mcp-config
             --mcp-config ${{ steps.empty_mcp.outputs.path }}
 
+      # ── Tracking usage Claude → DB feedback-app (cf. scripts/report-usage.cjs) ──
+      - name: Report Claude usage
+        if: always() && steps.claude.outputs.execution_file != ''
+        env:
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+          ISSUE_NUM: ${{ steps.ctx.outputs.issue }}
+          REPO: ${{ steps.ctx.outputs.repo }}
+          WORKFLOW_NAME: Claude Estimate
+          STEP_NAME: estimate
+          RUN_ID: ${{ github.run_id }}
+          CLAUDE_MODEL: ${{ inputs.model }}
+          FEEDBACK_APP_URL: ${{ vars.FEEDBACK_APP_URL }}
+          AGENT_CALLBACK_SECRET: ${{ secrets.AGENT_CALLBACK_SECRET }}
+        run: |
+          REF="${{ github.job_workflow_sha || github.sha }}"
+          curl -fsSL "https://raw.githubusercontent.com/AlexandreScouad/claude-workflows/${REF}/scripts/report-usage.cjs" -o "$RUNNER_TEMP/report-usage.cjs" \
+            && node "$RUNNER_TEMP/report-usage.cjs" \
+            || echo "::notice::report-usage (estimate) skipped"
+
       # ── Renvoi de l'analyse à feedback-app (feedback-app#635) ──
       # Source de vérité : la DB feedback-app, qui relance alors son chiffrage.
       # En cas d'échec on le dit aussi (status failed) : l'estimation part tout
